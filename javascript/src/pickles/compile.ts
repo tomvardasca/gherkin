@@ -174,10 +174,11 @@ function compileScenarioOutline(
   scenario.examples
     .filter((e) => e.tableHeader)
     .forEach((examples) => {
-      const placeholders = examples.tableHeader.cells.map((cell) => `<${cell.value}>`)
+      const variableCells = examples.tableHeader.cells
+      const placeholders: string[] = []
       const firstMatches = new Map<string, number>()
       examples.tableBody.forEach((valuesRow) => {
-        const interpolate = createInterpolator(placeholders, valuesRow.cells, firstMatches)
+        const interpolate = createInterpolator(variableCells, valuesRow, placeholders, firstMatches)
         let lastKeywordType = StepKeywordType.UNKNOWN
         const steps = [] as PickleStep[]
         if (scenario.steps.length !== 0) {
@@ -279,14 +280,24 @@ function createPickleArguments(
 type Interpolate = (text: string) => string
 
 function createInterpolator(
-  placeholders: readonly string[],
-  valueCells: readonly TableCell[],
+  variableCells: readonly TableCell[],
+  valuesRow: TableRow,
+  placeholders: string[],
   firstMatches: Map<string, number>
 ): Interpolate {
   let replacements: string[]
   return (text) => {
-    // At the first interpolation, read every column (even unused ones) and escape literal dollars.
-    replacements ??= placeholders.map((_, i) => valueCells[i].value.replace(/\$/g, '$$$$'))
+    if (!replacements) {
+      const valueCells = valuesRow ? valuesRow.cells : []
+      replacements = []
+      // Visit all columns in header order, pairing even sparse headers with the original cells.
+      // Prepare each placeholder once per table and escape literal dollars once per value.
+      variableCells.forEach((variableCell, n) => {
+        const valueCell = valueCells[n]
+        placeholders[replacements.length] ??= `<${variableCell.value}>`
+        replacements.push(valueCell.value.replace(/\$/g, '$$$$'))
+      })
+    }
     if (!text.includes('<')) {
       return text
     }
