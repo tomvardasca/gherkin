@@ -11,6 +11,7 @@ import GherkinClassicTokenMatcher from '../src/GherkinClassicTokenMatcher.js'
 import GherkinInMarkdownTokenMatcher from '../src/GherkinInMarkdownTokenMatcher.js'
 import generateMessages from '../src/generateMessages.js'
 import Parser from '../src/Parser.js'
+import compile from '../src/pickles/compile.js'
 
 describe('Parser', () => {
   describe('with Gherkin Classic', () => {
@@ -173,6 +174,55 @@ describe('Parser', () => {
       const pickle = envelopes.find((envelope) => envelope.pickle).pickle
 
       assert.strictEqual(pickle.steps[0].text, 'the thing is triggered and has foo')
+    })
+
+    it('substitutes in column order for each Examples table, including duplicate headers', () => {
+      const ast = parser.parse(`Feature: Substitution order
+  Scenario Outline: <a> <b> <c>
+    Given <c>
+    Examples:
+      | a   | b   | a       | c   |
+      | <b> | <a> | done    | <b> |
+      | one | two | ignored | <a> |
+    Examples:
+      | c   | b   | a     |
+      | <b> | <a> | final |
+`)
+      const pickles = compile(ast, '', IdGenerator.incrementing())
+
+      assert.deepStrictEqual(
+        pickles.map((pickle) => [pickle.name, pickle.steps[0].text]),
+        [
+          ['done done <b>', '<b>'],
+          ['one two <a>', '<a>'],
+          ['final final final', 'final'],
+        ]
+      )
+    })
+
+    it('treats placeholders and replacement dollars literally in steps and arguments', () => {
+      const value = "$& $$ $1 $' $` $<name> ☃"
+      const ast = parser.parse(`Feature: Literal substitution
+  Scenario Outline: Scenario 1
+    Given <a.b> <axb>
+      | <a.b>\\|<a.b> | <empty> | 2 < 3 |
+      """text/<type>
+      <<a.b>> <unknown>
+      """
+    Examples:
+      | a.b      | empty | type  |
+      | ${value} |       | plain |
+`)
+      const [pickle] = compile(ast, '', IdGenerator.incrementing())
+      const [step] = pickle.steps
+
+      assert.strictEqual(step.text, `${value} <axb>`)
+      assert.deepStrictEqual(
+        step.argument.dataTable.rows[0].cells.map((cell) => cell.value),
+        [`${value}|${value}`, '', '2 < 3']
+      )
+      assert.strictEqual(step.argument.docString.mediaType, 'text/plain')
+      assert.strictEqual(step.argument.docString.content, `<${value}> <unknown>`)
     })
 
     it('can change the default language', () => {

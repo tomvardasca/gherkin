@@ -137,7 +137,7 @@ function compileScenario(
     backgroundSteps.forEach((step) => {
       lastKeywordType =
         step.keywordType === StepKeywordType.CONJUNCTION ? lastKeywordType : step.keywordType
-      steps.push(pickleStep(step, [], null, newId, lastKeywordType))
+      steps.push(pickleStep(step, newId, lastKeywordType))
     })
   }
 
@@ -146,7 +146,7 @@ function compileScenario(
   scenario.steps.forEach((step) => {
     lastKeywordType =
       step.keywordType === StepKeywordType.CONJUNCTION ? lastKeywordType : step.keywordType
-    steps.push(pickleStep(step, [], null, newId, lastKeywordType))
+    steps.push(pickleStep(step, newId, lastKeywordType))
   })
 
   const pickle: Pickle = {
@@ -174,15 +174,17 @@ function compileScenarioOutline(
   scenario.examples
     .filter((e) => e.tableHeader)
     .forEach((examples) => {
-      const variableCells = examples.tableHeader.cells
+      const placeholders = examples.tableHeader.cells.map((cell) => `<${cell.value}>`)
+      const firstMatches = new Map<string, number>()
       examples.tableBody.forEach((valuesRow) => {
+        const interpolate = createInterpolator(placeholders, valuesRow.cells, firstMatches)
         let lastKeywordType = StepKeywordType.UNKNOWN
         const steps = [] as PickleStep[]
         if (scenario.steps.length !== 0) {
           backgroundSteps.forEach((step) => {
             lastKeywordType =
               step.keywordType === StepKeywordType.CONJUNCTION ? lastKeywordType : step.keywordType
-            steps.push(pickleStep(step, [], null, newId, lastKeywordType))
+            steps.push(pickleStep(step, newId, lastKeywordType))
           })
         }
 
@@ -193,10 +195,10 @@ function compileScenarioOutline(
               : scenarioOutlineStep.keywordType
           const step = pickleStep(
             scenarioOutlineStep,
-            variableCells,
-            valuesRow,
             newId,
-            lastKeywordType
+            lastKeywordType,
+            interpolate,
+            valuesRow
           )
           steps.push(step)
         })
@@ -211,7 +213,7 @@ function compileScenarioOutline(
           uri,
           location: valuesRow.location,
           astNodeIds: [scenario.id, valuesRow.id],
-          name: interpolate(scenario.name, variableCells, valuesRow.cells),
+          name: interpolate(scenario.name),
           language,
           steps,
           tags,
@@ -223,23 +225,19 @@ function compileScenarioOutline(
 function pickleDocString(
   argumentIndex: number,
   argument: DocString,
-  variableCells: readonly TableCell[],
-  valueCells: readonly TableCell[]
+  interpolate: Interpolate
 ): PickleDocString {
   return {
     argumentIndex,
-    content: interpolate(argument.content, variableCells, valueCells),
-    mediaType: argument.mediaType
-      ? interpolate(argument.mediaType, variableCells, valueCells)
-      : undefined,
+    content: interpolate(argument.content),
+    mediaType: argument.mediaType ? interpolate(argument.mediaType) : undefined,
   }
 }
 
 function pickleTable(
   argumentIndex: number,
   argument: DataTable,
-  variableCells: readonly TableCell[],
-  valueCells: readonly TableCell[]
+  interpolate: Interpolate
 ): PickleTable {
   return {
     argumentIndex,
@@ -247,7 +245,7 @@ function pickleTable(
       return {
         cells: row.cells.map((cell) => {
           return {
-            value: interpolate(cell.value, variableCells, valueCells),
+            value: interpolate(cell.value),
           }
         }),
       }
@@ -257,64 +255,84 @@ function pickleTable(
 
 function createPickleArguments(
   step: Step,
-  variableCells: readonly TableCell[],
-  valueCells: readonly TableCell[]
+  interpolate: Interpolate
 ): PickleStepArgument | undefined {
   if (step.dataTable && step.docString) {
     const tableFirst = step.docString.location.line > step.dataTable.location.line
     return {
-      docString: pickleDocString(tableFirst ? 2 : 1, step.docString, variableCells, valueCells),
-      dataTable: pickleTable(tableFirst ? 1 : 2, step.dataTable, variableCells, valueCells),
+      docString: pickleDocString(tableFirst ? 2 : 1, step.docString, interpolate),
+      dataTable: pickleTable(tableFirst ? 1 : 2, step.dataTable, interpolate),
     }
   } else if (step.dataTable) {
     return {
-      dataTable: pickleTable(undefined, step.dataTable, variableCells, valueCells),
+      dataTable: pickleTable(undefined, step.dataTable, interpolate),
     }
   } else if (step.docString) {
     return {
-      docString: pickleDocString(undefined, step.docString, variableCells, valueCells),
+      docString: pickleDocString(undefined, step.docString, interpolate),
     }
   }
 
   return undefined
 }
 
-function interpolate(
-  name: string,
-  variableCells: readonly TableCell[],
-  valueCells: readonly TableCell[]
-) {
-  variableCells.forEach((variableCell, n) => {
-    const valueCell = valueCells[n]
-    const valuePattern = `<${variableCell.value}>`
-    const escapedPattern = valuePattern.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')
-    const regexp = new RegExp(escapedPattern, 'g')
-    // JS Specific - dollar sign needs to be escaped with another dollar sign
-    // https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/String/replace#Specifying_a_string_as_a_parameter
-    const replacement = valueCell.value.replace(/\$/g, '$$$$')
-    name = name.replace(regexp, replacement)
-  })
-  return name
+type Interpolate = (text: string) => string
+
+function createInterpolator(
+  placeholders: readonly string[],
+  valueCells: readonly TableCell[],
+  firstMatches: Map<string, number>
+): Interpolate {
+  let replacements: string[]
+  return (text) => {
+    // At the first interpolation, read every column (even unused ones) and escape literal dollars.
+    replacements ??= placeholders.map((_, i) => valueCells[i].value.replace(/\$/g, '$$$$'))
+    if (!text.includes('<')) {
+      return text
+    }
+
+    // Cache only original templates within this Examples table. A replacement can introduce
+    // later placeholders, so only the first matching column is fixed across rows.
+    let first = firstMatches.get(text)
+    if (first === undefined) {
+      first = placeholders.findIndex((placeholder) => text.includes(placeholder))
+      firstMatches.set(text, first)
+    }
+    if (first === -1) {
+      return text
+    }
+
+    for (let i = first; i < placeholders.length; i++) {
+      const placeholder = placeholders[i]
+      if (!text.includes(placeholder)) {
+        continue
+      }
+      text = text.replaceAll(placeholder, replacements[i])
+      if (!text.includes('<')) {
+        break
+      }
+    }
+    return text
+  }
 }
 
 function pickleStep(
   step: Step,
-  variableCells: readonly TableCell[],
-  valuesRow: TableRow | null,
   newId: IdGenerator.NewId,
-  keywordType: StepKeywordType
+  keywordType: StepKeywordType,
+  interpolate: Interpolate = (text) => text,
+  valuesRow?: TableRow
 ): PickleStep {
   const astNodeIds = [step.id]
   if (valuesRow) {
     astNodeIds.push(valuesRow.id)
   }
-  const valueCells = valuesRow ? valuesRow.cells : []
 
   return {
     id: newId(),
-    text: interpolate(step.text, variableCells, valueCells),
+    text: interpolate(step.text),
     type: pickleStepTypeFromKeyword[keywordType],
-    argument: createPickleArguments(step, variableCells, valueCells),
+    argument: createPickleArguments(step, interpolate),
     astNodeIds: astNodeIds,
   }
 }
