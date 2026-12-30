@@ -175,8 +175,8 @@ function compileScenarioOutline(
     .filter((e) => e.tableHeader)
     .forEach((examples) => {
       const variableCells = examples.tableHeader.cells
-      const placeholders: string[] = []
-      const firstMatches = new Map<string, number>()
+      const placeholders: Placeholder[] = []
+      const firstMatches: number[] = []
       examples.tableBody.forEach((valuesRow) => {
         const interpolate = createInterpolator(variableCells, valuesRow, placeholders, firstMatches)
         let lastKeywordType = StepKeywordType.UNKNOWN
@@ -278,14 +278,23 @@ function createPickleArguments(
 }
 
 type Interpolate = (text: string) => string
+type Placeholder = { literal: string; pattern: RegExp }
+
+function createPlaceholder(cell: TableCell): Placeholder {
+  // A global regex handles repeated placeholders with dollar-containing values in one pass.
+  const literal = `<${cell.value}>`
+  const escaped = literal.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')
+  return { literal, pattern: new RegExp(escaped, 'g') }
+}
 
 function createInterpolator(
   variableCells: readonly TableCell[],
   valuesRow: TableRow,
-  placeholders: string[],
-  firstMatches: Map<string, number>
+  placeholders: Placeholder[],
+  firstMatches: number[]
 ): Interpolate {
   let replacements: string[]
+  let nextField = 0
   return (text) => {
     if (!replacements) {
       const valueCells = valuesRow ? valuesRow.cells : []
@@ -294,32 +303,34 @@ function createInterpolator(
       // Prepare each placeholder once per table and escape literal dollars once per value.
       variableCells.forEach((variableCell, n) => {
         const valueCell = valueCells[n]
-        placeholders[replacements.length] ??= `<${variableCell.value}>`
+        placeholders[replacements.length] ??= createPlaceholder(variableCell)
         replacements.push(valueCell.value.replace(/\$/g, '$$$$'))
       })
     }
-    if (!text.includes('<')) {
-      return text
+    if (placeholders.length === 1) {
+      return text.replace(placeholders[0].pattern, replacements[0])
     }
 
-    // Cache only original templates within this Examples table. A replacement can introduce
-    // later placeholders, so only the first matching column is fixed across rows.
-    let first = firstMatches.get(text)
-    if (first === undefined) {
-      first = placeholders.findIndex((placeholder) => text.includes(placeholder))
-      firstMatches.set(text, first)
+    // Each Examples row visits the same outline fields in the same order. Index by position
+    // to avoid hashing long strings. Only the first match is fixed across rows, since a
+    // replacement can introduce later placeholders.
+    if (nextField === firstMatches.length) {
+      firstMatches.push(
+        text.includes('<') ? placeholders.findIndex(({ literal }) => text.includes(literal)) : -1
+      )
     }
+    const first = firstMatches[nextField++]
     if (first === -1) {
       return text
     }
 
     for (let i = first; i < placeholders.length; i++) {
-      const placeholder = placeholders[i]
-      if (!text.includes(placeholder)) {
+      const { literal, pattern } = placeholders[i]
+      if (i !== first && !text.includes(literal)) {
         continue
       }
-      text = text.replaceAll(placeholder, replacements[i])
-      if (!text.includes('<')) {
+      text = text.replace(pattern, replacements[i])
+      if (i + 1 < placeholders.length && !text.includes('<')) {
         break
       }
     }
