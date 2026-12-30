@@ -270,19 +270,12 @@ function createInterpolator(
         replacements.push(valueCell.value.replace(/\$/g, '$$$$'))
       })
     }
-    if (placeholders.length === 1) {
-      return text.replace(placeholders[0].pattern, replacements[0])
-    }
-
     // Each Examples row visits the same outline fields in the same order. Index by position
     // to avoid hashing long strings. Only the first match is fixed across rows, since a
     // replacement can introduce later placeholders.
-    if (nextField === firstMatches.length) {
-      firstMatches.push(
-        text.includes('<') ? placeholders.findIndex(({ literal }) => text.includes(literal)) : -1
-      )
-    }
-    const first = firstMatches[nextField++]
+    const field = nextField++
+    firstMatches[field] ??= firstColumnToTry(text, placeholders)
+    const first = firstMatches[field]
     if (first === -1) {
       return text
     }
@@ -299,6 +292,14 @@ function createInterpolator(
     }
     return text
   }
+}
+
+function firstColumnToTry(text: string, placeholders: readonly Placeholder[]): number {
+  // A single replacement already checks for a match, so it needs no preliminary scan.
+  if (placeholders.length === 1) {
+    return 0
+  }
+  return text.includes('<') ? placeholders.findIndex(({ literal }) => text.includes(literal)) : -1
 }
 
 function pickleStep(
