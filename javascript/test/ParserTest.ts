@@ -221,6 +221,33 @@ describe('Parser', () => {
       assert.strictEqual(docStep.argument.docString.content, `<${value}> <unknown>`)
     })
 
+    it('applies later columns to long table cells and repeated DocString placeholders', () => {
+      const prefix = '☃'.repeat(16_384)
+      const ast = parser.parse(`Feature: Long templates
+  Scenario Outline: Scenario 1
+    Given a step
+      | ${prefix}<amount> | ${prefix}<unknown> |
+    And a step
+      """
+      ${'<amount>'.repeat(2200)}
+      """
+    Examples:
+      | unused | amount  | sign |
+      | x      | <sign>5 | $&   |
+      | y      | 12      | €    |
+`)
+      const pickles = compile(ast, '', messages.IdGenerator.incrementing())
+
+      for (const [row, amount] of ['$&5', '12'].entries()) {
+        const [table, doc] = pickles[row].steps
+        assert.deepStrictEqual(
+          table.argument.dataTable.rows[0].cells.map((cell) => cell.value),
+          [`${prefix}${amount}`, `${prefix}<unknown>`]
+        )
+        assert.strictEqual(doc.argument.docString.content, amount.repeat(2200))
+      }
+    })
+
     it('can change the default language', () => {
       const matcher = new GherkinClassicTokenMatcher('no')
       const parser = new Parser(new AstBuilder(messages.IdGenerator.incrementing()), matcher)

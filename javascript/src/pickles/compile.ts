@@ -161,7 +161,7 @@ function compileScenarioOutline(
     .forEach((examples) => {
       const variableCells = examples.tableHeader.cells
       const placeholders: Placeholder[] = []
-      const firstMatches = new Map<string, number>()
+      const firstMatches: number[] = []
       examples.tableBody.forEach((valuesRow) => {
         const interpolate = createInterpolator(variableCells, valuesRow, placeholders, firstMatches)
         let lastKeywordType = messages.StepKeywordType.UNKNOWN
@@ -254,9 +254,10 @@ function createInterpolator(
   variableCells: readonly messages.TableCell[],
   valuesRow: messages.TableRow,
   placeholders: Placeholder[],
-  firstMatches: Map<string, number>
+  firstMatches: number[]
 ): Interpolate {
   let replacements: string[]
+  let nextField = 0
   return (text) => {
     if (!replacements) {
       const valueCells = valuesRow ? valuesRow.cells : []
@@ -269,28 +270,30 @@ function createInterpolator(
         replacements.push(valueCell.value.replace(/\$/g, '$$$$'))
       })
     }
-    if (!text.includes('<')) {
-      return text
+    if (placeholders.length === 1) {
+      return text.replace(placeholders[0].pattern, replacements[0])
     }
 
-    // Cache only original templates within this Examples table. A replacement can introduce
-    // later placeholders, so only the first matching column is fixed across rows.
-    let first = firstMatches.get(text)
-    if (first === undefined) {
-      first = placeholders.findIndex(({ literal }) => text.includes(literal))
-      firstMatches.set(text, first)
+    // Each Examples row visits the same outline fields in the same order. Index by position
+    // to avoid hashing long strings. Only the first match is fixed across rows, since a
+    // replacement can introduce later placeholders.
+    if (nextField === firstMatches.length) {
+      firstMatches.push(
+        text.includes('<') ? placeholders.findIndex(({ literal }) => text.includes(literal)) : -1
+      )
     }
+    const first = firstMatches[nextField++]
     if (first === -1) {
       return text
     }
 
     for (let i = first; i < placeholders.length; i++) {
       const { literal, pattern } = placeholders[i]
-      if (!text.includes(literal)) {
+      if (i !== first && !text.includes(literal)) {
         continue
       }
       text = text.replace(pattern, replacements[i])
-      if (!text.includes('<')) {
+      if (i + 1 < placeholders.length && !text.includes('<')) {
         break
       }
     }
