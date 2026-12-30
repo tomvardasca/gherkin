@@ -122,7 +122,7 @@ function compileScenario(
         step.keywordType === messages.StepKeywordType.CONJUNCTION
           ? lastKeywordType
           : step.keywordType
-      steps.push(pickleStep(step, [], null, newId, lastKeywordType))
+      steps.push(pickleStep(step, newId, lastKeywordType))
     })
   }
 
@@ -131,7 +131,7 @@ function compileScenario(
   scenario.steps.forEach((step) => {
     lastKeywordType =
       step.keywordType === messages.StepKeywordType.CONJUNCTION ? lastKeywordType : step.keywordType
-    steps.push(pickleStep(step, [], null, newId, lastKeywordType))
+    steps.push(pickleStep(step, newId, lastKeywordType))
   })
 
   const pickle: messages.Pickle = {
@@ -160,7 +160,10 @@ function compileScenarioOutline(
     .filter((e) => e.tableHeader)
     .forEach((examples) => {
       const variableCells = examples.tableHeader.cells
+      const placeholders: Placeholder[] = []
+      const firstMatches: number[] = []
       examples.tableBody.forEach((valuesRow) => {
+        const interpolate = createInterpolator(variableCells, valuesRow, placeholders, firstMatches)
         let lastKeywordType = messages.StepKeywordType.UNKNOWN
         const steps = [] as messages.PickleStep[]
         if (scenario.steps.length !== 0) {
@@ -169,7 +172,7 @@ function compileScenarioOutline(
               step.keywordType === messages.StepKeywordType.CONJUNCTION
                 ? lastKeywordType
                 : step.keywordType
-            steps.push(pickleStep(step, [], null, newId, lastKeywordType))
+            steps.push(pickleStep(step, newId, lastKeywordType))
           })
         }
 
@@ -180,10 +183,10 @@ function compileScenarioOutline(
               : scenarioOutlineStep.keywordType
           const step = pickleStep(
             scenarioOutlineStep,
-            variableCells,
-            valuesRow,
             newId,
-            lastKeywordType
+            lastKeywordType,
+            interpolate,
+            valuesRow
           )
           steps.push(step)
         })
@@ -198,7 +201,7 @@ function compileScenarioOutline(
           uri,
           location: valuesRow.location,
           astNodeIds: [scenario.id, valuesRow.id],
-          name: interpolate(scenario.name, variableCells, valuesRow.cells),
+          name: interpolate(scenario.name),
           language,
           steps,
           tags,
@@ -209,8 +212,7 @@ function compileScenarioOutline(
 
 function createPickleArguments(
   step: messages.Step,
-  variableCells: readonly messages.TableCell[],
-  valueCells: readonly messages.TableCell[]
+  interpolate: Interpolate
 ): messages.PickleStepArgument | undefined {
   if (step.dataTable) {
     const argument = step.dataTable
@@ -219,7 +221,7 @@ function createPickleArguments(
         return {
           cells: row.cells.map((cell) => {
             return {
-              value: interpolate(cell.value, variableCells, valueCells),
+              value: interpolate(cell.value),
             }
           }),
         }
@@ -229,51 +231,94 @@ function createPickleArguments(
   } else if (step.docString) {
     const argument = step.docString
     const docString: messages.PickleDocString = {
-      content: interpolate(argument.content, variableCells, valueCells),
+      content: interpolate(argument.content),
     }
     if (argument.mediaType) {
-      docString.mediaType = interpolate(argument.mediaType, variableCells, valueCells)
+      docString.mediaType = interpolate(argument.mediaType)
     }
     return { docString }
   }
 }
 
-function interpolate(
-  name: string,
+type Interpolate = (text: string) => string
+type Placeholder = { literal: string; pattern: RegExp }
+
+function createPlaceholder(cell: messages.TableCell): Placeholder {
+  // ES2019 has no String.replaceAll, so compile a literal matcher once per header.
+  const literal = `<${cell.value}>`
+  const escaped = literal.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')
+  return { literal, pattern: new RegExp(escaped, 'g') }
+}
+
+function createInterpolator(
   variableCells: readonly messages.TableCell[],
-  valueCells: readonly messages.TableCell[]
-) {
-  variableCells.forEach((variableCell, n) => {
-    const valueCell = valueCells[n]
-    const valuePattern = `<${variableCell.value}>`
-    const escapedPattern = valuePattern.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')
-    const regexp = new RegExp(escapedPattern, 'g')
-    // JS Specific - dollar sign needs to be escaped with another dollar sign
-    // https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/String/replace#Specifying_a_string_as_a_parameter
-    const replacement = valueCell.value.replace(/\$/g, '$$$$')
-    name = name.replace(regexp, replacement)
-  })
-  return name
+  valuesRow: messages.TableRow,
+  placeholders: Placeholder[],
+  firstMatches: number[]
+): Interpolate {
+  let replacements: string[]
+  let nextField = 0
+  return (text) => {
+    if (!replacements) {
+      const valueCells = valuesRow ? valuesRow.cells : []
+      replacements = []
+      // Visit all columns in header order, pairing even sparse headers with the original cells.
+      // Prepare each placeholder once per table and escape literal dollars once per value.
+      variableCells.forEach((variableCell, n) => {
+        const valueCell = valueCells[n]
+        placeholders[replacements.length] ??= createPlaceholder(variableCell)
+        replacements.push(valueCell.value.replace(/\$/g, '$$$$'))
+      })
+    }
+    // Each Examples row visits the same outline fields in the same order. Index by position
+    // to avoid hashing long strings. Only the first match is fixed across rows, since a
+    // replacement can introduce later placeholders.
+    const field = nextField++
+    firstMatches[field] ??= firstColumnToTry(text, placeholders)
+    const first = firstMatches[field]
+    if (first === -1) {
+      return text
+    }
+
+    for (let i = first; i < placeholders.length; i++) {
+      const { literal, pattern } = placeholders[i]
+      if (i !== first && !text.includes(literal)) {
+        continue
+      }
+      text = text.replace(pattern, replacements[i])
+      if (i + 1 < placeholders.length && !text.includes('<')) {
+        break
+      }
+    }
+    return text
+  }
+}
+
+function firstColumnToTry(text: string, placeholders: readonly Placeholder[]): number {
+  // A single replacement already checks for a match, so it needs no preliminary scan.
+  if (placeholders.length === 1) {
+    return 0
+  }
+  return text.includes('<') ? placeholders.findIndex(({ literal }) => text.includes(literal)) : -1
 }
 
 function pickleStep(
   step: messages.Step,
-  variableCells: readonly messages.TableCell[],
-  valuesRow: messages.TableRow | null,
   newId: messages.IdGenerator.NewId,
-  keywordType: messages.StepKeywordType
+  keywordType: messages.StepKeywordType,
+  interpolate: Interpolate = (text) => text,
+  valuesRow?: messages.TableRow
 ): messages.PickleStep {
   const astNodeIds = [step.id]
   if (valuesRow) {
     astNodeIds.push(valuesRow.id)
   }
-  const valueCells = valuesRow ? valuesRow.cells : []
 
   return {
     id: newId(),
-    text: interpolate(step.text, variableCells, valueCells),
+    text: interpolate(step.text),
     type: pickleStepTypeFromKeyword[keywordType],
-    argument: createPickleArguments(step, variableCells, valueCells),
+    argument: createPickleArguments(step, interpolate),
     astNodeIds: astNodeIds,
   }
 }
